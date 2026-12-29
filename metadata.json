@@ -1,0 +1,6 @@
+{
+  "name": "Chokepoint",
+  "description": "Multimodal demand-surge forecasting and disruption console combining live free weather, marine, and FAA air data with classical neural networks, a 4-qubit VQC quantum-inspired simulator, QUBO optimization, and HMAC-SHA-256 audit-chain verification.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
