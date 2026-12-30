@@ -1,6 +1,144 @@
 export type BusinessMode = 'all' | 'rideshare' | 'freight' | 'hospitality' | 'retail';
-export type ViewTab = 'overview' | 'predictors' | 'optimizer' | 'audit';
-export type SignalLayer = 'air' | 'road' | 'weather' | 'shipping';
+export type ViewTab = 'overview' | 'predictors' | 'optimizer' | 'stocks' | 'audit';
+export type SignalLayer =
+  | 'heatmap'
+  | 'satellite'
+  | 'radar'
+  | 'air'
+  | 'airports'
+  | 'flights'
+  | 'boats'
+  | 'road'
+  | 'weather'
+  | 'shipping'
+  | 'capitals'
+  | 'cities';
+export type MapStyle = 'dark' | 'streets' | 'atlas';
+export type ForecastHorizon = 'h6' | 'h24' | 'h72';
+export type VesselCategory = 'cargo' | 'tanker' | 'passenger' | 'tug' | 'fishing' | 'sailing' | 'other';
+
+export interface StateBusinessScore {
+  abbr: string;
+  name: string;
+  fips: string;
+  score: number;
+  rank: number;
+  tier: 'Highest' | 'High' | 'Moderate' | 'Low';
+  modeScores: Record<BusinessMode, number>;
+  weatherTempC: number | null;
+  weatherCondition: string | null;
+  weatherSeverity: number;
+  nearestHubId: string;
+  nearestHubCode: string;
+  nearestHubName: string;
+  nearestHubDistanceKm: number;
+  economicBase: number;
+}
+
+export interface LiveAircraft {
+  hex: string;
+  callsign: string;
+  type: string;
+  registration: string;
+  lat: number;
+  lon: number;
+  altitudeFt: number;
+  groundSpeedKt: number;
+  headingDeg: number;
+  verticalRateFpm: number;
+}
+
+export interface PredictedStateBusiness {
+  abbr: string;
+  name: string;
+  fips: string;
+  score: number;
+  currentScore: number;
+  delta: number;
+  rank: number;
+  tier: 'Highest' | 'High' | 'Moderate' | 'Low';
+  horizon: ForecastHorizon;
+  mlpScore: number;
+  vqcScore: number;
+  weatherTempC: number | null;
+  weatherCondition: string | null;
+  nearestHubId: string;
+  nearestHubCode: string;
+  nearestHubName: string;
+}
+
+export interface LiveFlightsPayload {
+  fetchedAt: string;
+  source: 'adsb-lol-live' | 'opensky-live' | 'unavailable';
+  totalObserved: number;
+  aircraft: LiveAircraft[];
+}
+
+export interface LiveVessel {
+  mmsi: string;
+  name: string;
+  callsign: string;
+  flag: string;
+  typeCode: number;
+  category: VesselCategory;
+  categoryLabel: string;
+  lat: number;
+  lon: number;
+  speedKt: number;
+  headingDeg: number;
+  lengthM: number | null;
+  beamM: number | null;
+  destination: string;
+  seenAt: string;
+  region: string;
+}
+
+export interface LiveVesselsPayload {
+  fetchedAt: string;
+  source: 'openwaters-ais-live' | 'unavailable';
+  totalObserved: number;
+  regionCounts: Record<string, number>;
+  vessels: LiveVessel[];
+}
+
+export type StockSignal = 'RISE' | 'HOLD' | 'FALL';
+export type StockSector = 'Airlines' | 'Freight' | 'Rail & Ocean' | 'Mobility' | 'Hospitality' | 'Energy' | 'Retail' | 'Benchmark';
+
+export interface StockQuote {
+  symbol: string;
+  name: string;
+  sector: StockSector;
+  price: number;
+  previousClose: number;
+  change: number;
+  changePct: number;
+  dayHigh: number;
+  dayLow: number;
+  volume: number;
+  marketTime: string;
+  currency: string;
+  sparkline: number[];
+}
+
+export interface LiveStocksPayload {
+  fetchedAt: string;
+  source: 'yahoo-finance-live' | 'unavailable';
+  quotes: StockQuote[];
+}
+
+export interface RegionalWeatherPoint {
+  id: string;
+  name: string;
+  state: string;
+  lat: number;
+  lon: number;
+  tempC: number;
+  windKmh: number;
+  precipMm: number;
+  weatherCode: number;
+  conditionLabel: string;
+  severity: number;
+}
 
 export interface SignalVector {
   /** Normalized 0..1 air cancellation/delay disruption score */
@@ -94,6 +232,8 @@ export interface LiveFeedPayload {
   observations: Record<string, HubLiveObservation>;
   alerts: WeatherAlert[];
   faaDelayCount: number;
+  faaDelays?: Record<string, LiveAirDelay>;
+  regionalWeather?: RegionalWeatherPoint[];
   notes: string[];
 }
 
@@ -162,6 +302,8 @@ export interface QuboSolution {
   synergyBonus: number;
   finalEnergy: number;
   energyHistory: number[];
+  exactVerified: boolean;
+  annealerMatchedExact: boolean;
   allocations: {
     hubId: string;
     hubName: string;

@@ -182,13 +182,31 @@ export function solveQuboAnnealing(
     return linear + quad + penalty;
   };
 
+  const stateCost = (x: number[]) => {
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+      if (x[i]) total += costs[i];
+    }
+    return total;
+  };
+
   // Simulated Quantum Annealing with transverse-field tunneling across 4 replicas
   const replicas: number[][] = Array.from({ length: 4 }, () =>
     Array.from({ length: n }, () => (rng() > 0.65 ? 1 : 0)),
   );
 
-  let bestState = [...replicas[0]];
+  // Start strictly from the best FEASIBLE state (empty allocation is always feasible for budget >= 0)
+  let bestState = new Array(n).fill(0);
   let bestEnergy = evalEnergy(bestState);
+  for (const rep of replicas) {
+    if (stateCost(rep) <= budget) {
+      const e = evalEnergy(rep);
+      if (e < bestEnergy) {
+        bestEnergy = e;
+        bestState = [...rep];
+      }
+    }
+  }
   const energyHistory: number[] = [];
 
   const steps = 60;
@@ -231,12 +249,9 @@ export function solveQuboAnnealing(
       }
 
       const finalReplicaE = evalEnergy(state);
-      if (finalReplicaE < bestEnergy) {
-        const totalCost = state.reduce((sum, bit, idx) => sum + (bit ? costs[idx] : 0), 0);
-        if (totalCost <= budget) {
-          bestEnergy = finalReplicaE;
-          bestState = [...state];
-        }
+      if (finalReplicaE < bestEnergy && stateCost(state) <= budget) {
+        bestEnergy = finalReplicaE;
+        bestState = [...state];
       }
     }
 
@@ -245,19 +260,47 @@ export function solveQuboAnnealing(
     }
   }
 
-  // Ensure valid feasible solution if random init missed budget
-  let runningCost = bestState.reduce((sum, bit, idx) => sum + (bit ? costs[idx] : 0), 0);
-  if (runningCost > budget) {
-    const order = hubs
-      .map((_, idx) => ({ idx, ratio: values[idx] / Math.max(1, costs[idx]) }))
-      .sort((a, b) => a.ratio - b.ratio);
-    for (const item of order) {
-      if (bestState[item.idx] && runningCost > budget) {
-        bestState[item.idx] = 0;
-        runningCost -= costs[item.idx];
+  // Exact feasible branch-and-bound verification for small hub networks (n <= 16)
+  let exactVerified = false;
+  let annealerMatchedExact = true;
+  if (n <= 16) {
+    exactVerified = true;
+    let exactBestEnergy = evalEnergy(new Array(n).fill(0));
+    let exactBestState = new Array(n).fill(0);
+    const work = new Array(n).fill(0);
+
+    const search = (idx: number, accCost: number) => {
+      if (idx === n) {
+        const e = evalEnergy(work);
+        if (e < exactBestEnergy) {
+          exactBestEnergy = e;
+          exactBestState = [...work];
+        }
+        return;
       }
+      // Branch: hold (0)
+      work[idx] = 0;
+      search(idx + 1, accCost);
+      // Branch: deploy (1) if within budget
+      const nextCost = accCost + costs[idx];
+      if (nextCost <= budget) {
+        work[idx] = 1;
+        search(idx + 1, nextCost);
+      }
+      work[idx] = 0;
+    };
+
+    search(0, 0);
+
+    if (exactBestEnergy < bestEnergy - 1e-6) {
+      annealerMatchedExact = false;
+      bestState = exactBestState;
+      bestEnergy = exactBestEnergy;
+      energyHistory[energyHistory.length - 1] = Number(bestEnergy.toFixed(2));
     }
   }
+
+  const runningCost = stateCost(bestState);
 
   // Compute exact final metrics
   let expectedLift = 0;
@@ -274,10 +317,13 @@ export function solveQuboAnnealing(
 
   const allocations = hubs
     .map((hub, idx) => {
-      let syn = 0;
-      for (let j = 0; j < n; j++) {
-        if (j !== idx && bestState[j]) {
-          syn += J[idx][j];
+      // Attribute half of each active neighbor edge so the column sums to headline synergyBonus
+      let synShare = 0;
+      if (bestState[idx]) {
+        for (let j = 0; j < n; j++) {
+          if (j !== idx && bestState[j]) {
+            synShare += J[idx][j] * 0.5;
+          }
         }
       }
       return {
@@ -288,7 +334,7 @@ export function solveQuboAnnealing(
         cost: costs[idx],
         surgeScore: Number((surgeScores[hub.id] ?? 0).toFixed(1)),
         modeScore: values[idx],
-        synergyContribution: Number(syn.toFixed(1)),
+        synergyContribution: Number(synShare.toFixed(1)),
         efficiency: Number((values[idx] / Math.max(1, costs[idx])).toFixed(2)),
       };
     })
@@ -302,6 +348,8 @@ export function solveQuboAnnealing(
     synergyBonus: Number(synergyBonus.toFixed(1)),
     finalEnergy: Number(evalEnergy(bestState).toFixed(2)),
     energyHistory,
+    exactVerified,
+    annealerMatchedExact,
     allocations,
   };
 }

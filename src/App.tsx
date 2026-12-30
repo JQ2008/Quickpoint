@@ -25,11 +25,18 @@ import {
   VqcParams,
 } from './lib/engines/quantum';
 import {
+  computePredictedStateBusiness,
+  computeStateBusinessScores,
+} from './lib/engines/stateBusiness';
+import {
   AuditEntry,
   AuditVerifyReport,
   BusinessMode,
   ClassicalPrediction,
+  ForecastHorizon,
   LiveFeedPayload,
+  LiveFlightsPayload,
+  LiveVesselsPayload,
   ModelTrainingState,
   QuantumPrediction,
   SignalLayer,
@@ -41,6 +48,7 @@ import { AuditView } from './components/AuditView';
 import { OptimizerView } from './components/OptimizerView';
 import { OverviewView } from './components/OverviewView';
 import { PredictorsView } from './components/PredictorsView';
+import { StocksView } from './components/StocksView';
 import { TopBar } from './components/TopBar';
 
 const TRAINING_CORPUS = buildTrainingCorpus(72);
@@ -76,7 +84,7 @@ const DEFAULT_SIGNAL: SignalVector = {
 
 const INITIAL_KEYRING: KeyringConfig = {
   activeKeyId: 'k1-2026q4',
-  activeSecret: 'chokepoint-demo-active-hmac-key-v1',
+  activeSecret: 'quickpoint-demo-active-hmac-key-v1',
   previousKeys: [],
 };
 
@@ -84,15 +92,27 @@ export default function App() {
   const [activeView, setActiveView] = useState<ViewTab>('overview');
   const [businessMode, setBusinessMode] = useState<BusinessMode>('all');
   const [selectedHubId, setSelectedHubId] = useState<string>('nyc');
+  const [selectedStateAbbr, setSelectedStateAbbr] = useState<string | null>(null);
   const [activeLayers, setActiveLayers] = useState<Record<SignalLayer, boolean>>({
+    heatmap: true,
+    satellite: true,
+    radar: true,
     air: true,
+    airports: true,
+    flights: true,
+    boats: true,
     road: true,
     weather: true,
     shipping: true,
+    capitals: true,
+    cities: true,
   });
+  const [forecastHorizon, setForecastHorizon] = useState<ForecastHorizon>('h6');
 
   // Live feed state
   const [feed, setFeed] = useState<LiveFeedPayload | null>(null);
+  const [flights, setFlights] = useState<LiveFlightsPayload | null>(null);
+  const [vessels, setVessels] = useState<LiveVesselsPayload | null>(null);
   const [isLoadingFeed, setIsLoadingFeed] = useState<boolean>(true);
   const [feedError, setFeedError] = useState<string | null>(null);
 
@@ -117,15 +137,14 @@ export default function App() {
   // HMAC-SHA-256 audit chain state
   const [keyring, setKeyring] = useState<KeyringConfig>(INITIAL_KEYRING);
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
-  const [rawJsonlOverride, setRawJsonlOverride] = useState<string | null>(null);
   const [strictKeyed, setStrictKeyed] = useState<boolean>(true);
   const [verifyReport, setVerifyReport] = useState<AuditVerifyReport | null>(null);
   const keyRotationCounter = useRef<number>(1);
   const auditInitialized = useRef<boolean>(false);
 
   const activeJsonl = useMemo(
-    () => rawJsonlOverride ?? serializeChainJsonl(auditEntries),
-    [auditEntries, rawJsonlOverride],
+    () => serializeChainJsonl(auditEntries),
+    [auditEntries],
   );
 
   const runVerification = useCallback(
@@ -140,9 +159,13 @@ export default function App() {
     [],
   );
 
+  const [overviewAutoRefresh, setOverviewAutoRefresh] = useState<boolean>(true);
+  const [overviewCountdown, setOverviewCountdown] = useState<number>(3);
+  const [overviewSyncCount, setOverviewSyncCount] = useState<number>(0);
+
   const loadFeeds = useCallback(
-    async (force = false) => {
-      setIsLoadingFeed(true);
+    async (force = false, silent = false) => {
+      if (!silent) setIsLoadingFeed(true);
       setFeedError(null);
       try {
         const res = await fetch(`/api/feeds${force ? '?force=1' : ''}`);
@@ -195,7 +218,6 @@ export default function App() {
               );
               const seeded = [e0, e1];
               setAuditEntries(seeded);
-              setRawJsonlOverride(null);
               await runVerification(serializeChainJsonl(seeded), INITIAL_KEYRING, true);
             } else if (force) {
               const nextEntry = await appendAuditEntry(
@@ -213,28 +235,71 @@ export default function App() {
               );
               const updated = [...prev, nextEntry];
               setAuditEntries(updated);
-              setRawJsonlOverride(null);
               await runVerification(serializeChainJsonl(updated), keyring, strictKeyed);
             }
           })();
           return prev;
         });
+        setOverviewSyncCount((c) => c + 1);
       } catch (err) {
-        setFeedError(
-          err instanceof Error ? err.message : 'Unable to reach live feeds server.',
-        );
+        if (!silent) {
+          setFeedError(
+            err instanceof Error ? err.message : 'Unable to reach live feeds server.',
+          );
+        }
       } finally {
-        setIsLoadingFeed(false);
+        if (!silent) setIsLoadingFeed(false);
       }
     },
     [keyring, runVerification, strictKeyed],
   );
 
+  const loadFlights = useCallback(async (force = false) => {
+    try {
+      const res = await fetch(`/api/flights${force ? '?force=1' : ''}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as LiveFlightsPayload;
+      setFlights(data);
+    } catch {
+      // Non-fatal: keep previous aircraft snapshot if transient failure occurs
+    }
+  }, []);
+
+  const loadVessels = useCallback(async (force = false) => {
+    try {
+      const res = await fetch(`/api/vessels${force ? '?force=1' : ''}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as LiveVesselsPayload;
+      setVessels(data);
+    } catch {
+      // Non-fatal: keep previous vessel snapshot if transient failure occurs
+    }
+  }, []);
+
   useEffect(() => {
     void loadFeeds(false);
+    void loadFlights(false);
+    void loadVessels(false);
     // Only fetch automatically once on initial mount
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Active 3-second auto-refresh on Overview (server caches safely protect upstream APIs)
+  useEffect(() => {
+    if (activeView !== 'overview' || !overviewAutoRefresh) return;
+    const tickTimer = window.setInterval(() => {
+      setOverviewCountdown((prev) => {
+        if (prev <= 1) {
+          void loadFeeds(false, true);
+          void loadFlights(false);
+          void loadVessels(false);
+          return 3;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(tickTimer);
+  }, [activeView, overviewAutoRefresh, loadFeeds, loadFlights, loadVessels]);
 
   // Re-verify automatically when strictKeyed changes
   useEffect(() => {
@@ -278,6 +343,29 @@ export default function App() {
         tippingPoints: tMap,
       };
     }, [businessMode, feed, mlpWeights, vqcParams]);
+
+  const stateBusiness = useMemo(
+    () =>
+      computeStateBusinessScores(
+        ensembleScores,
+        feed?.observations ?? {},
+        feed?.regionalWeather ?? [],
+        businessMode,
+      ),
+    [businessMode, ensembleScores, feed],
+  );
+
+  const predictedStateBusiness = useMemo(
+    () =>
+      computePredictedStateBusiness(
+        stateBusiness,
+        classicalPreds,
+        quantumPreds,
+        forecastHorizon,
+        businessMode,
+      ),
+    [businessMode, classicalPreds, forecastHorizon, quantumPreds, stateBusiness],
+  );
 
   // Selected hub live & What-If predictor calculations
   const selectedLiveSignals = signalsMap[selectedHubId] ?? DEFAULT_SIGNAL;
@@ -356,14 +444,49 @@ export default function App() {
       },
       keyring,
     );
-    setRawJsonlOverride(null);
+    setAuditEntries((prev) => [...prev, entry]);
+  };
+
+  const handleRunAnnealing = async () => {
+    const nextSeed = quboSeed + 17;
+    setQuboSeed(nextSeed);
+    const nextSol = solveQuboAnnealing(
+      HUBS,
+      ensembleScores,
+      signalsMap,
+      quboBudget,
+      businessMode,
+      quboSynergy,
+      nextSeed,
+    );
+    const entry = await appendAuditEntry(
+      auditEntries,
+      {
+        event_type: 'qubo_allocation',
+        hub_id: nextSol.selectedIds.join(',') || 'none',
+        summary: `QUBO allocation (${businessMode}, $${quboBudget}k, J=${quboSynergy.toFixed(1)}×): ${nextSol.selectedIds.length} hubs, $${nextSol.totalCost}k used`,
+        payload: {
+          mode: businessMode,
+          budget_k: quboBudget,
+          synergy_weight: Number(quboSynergy.toFixed(2)),
+          selected_count: nextSol.selectedIds.length,
+          total_cost_k: nextSol.totalCost,
+          expected_lift: nextSol.expectedLift,
+          synergy_bonus: nextSol.synergyBonus,
+          final_energy: nextSol.finalEnergy,
+          exact_verified: nextSol.exactVerified,
+          seed: nextSeed,
+        },
+      },
+      keyring,
+    );
     setAuditEntries((prev) => [...prev, entry]);
   };
 
   const handleRotateKey = async () => {
     keyRotationCounter.current += 1;
     const nextKeyId = `k${keyRotationCounter.current}-2026q4`;
-    const nextSecret = `chokepoint-rotated-secret-v${keyRotationCounter.current}-${Date.now().toString(36)}`;
+    const nextSecret = `quickpoint-rotated-secret-v${keyRotationCounter.current}-${Date.now().toString(36)}`;
     const nextRing: KeyringConfig = {
       activeKeyId: nextKeyId,
       activeSecret: nextSecret,
@@ -385,54 +508,7 @@ export default function App() {
     const updated = [...auditEntries, entry];
     setKeyring(nextRing);
     setAuditEntries(updated);
-    setRawJsonlOverride(null);
     await runVerification(serializeChainJsonl(updated), nextRing, strictKeyed);
-  };
-
-  const handleTamperPayload = () => {
-    if (auditEntries.length === 0) return;
-    const copy = JSON.parse(JSON.stringify(auditEntries)) as AuditEntry[];
-    const idx = copy.length > 1 ? 1 : 0;
-    copy[idx].summary = `${copy[idx].summary} [tampered]`;
-    const tampered = serializeChainJsonl(copy);
-    setRawJsonlOverride(tampered);
-    void runVerification(tampered, keyring, strictKeyed);
-  };
-
-  const handleDropEntry = () => {
-    if (auditEntries.length < 2) return;
-    const dropped = auditEntries.slice(1);
-    const text = serializeChainJsonl(dropped);
-    setRawJsonlOverride(text);
-    void runVerification(text, keyring, strictKeyed);
-  };
-
-  const handleInjectUnkeyed = async () => {
-    const unkeyed = await appendAuditEntry(
-      auditEntries,
-      {
-        event_type: 'ingest_snapshot',
-        hub_id: 'ord',
-        summary: 'Injected unkeyed sha256 entry',
-        payload: { unkeyed: true },
-        unkeyed: true,
-      },
-      keyring,
-    );
-    const text = serializeChainJsonl([...auditEntries, unkeyed]);
-    setRawJsonlOverride(text);
-    void runVerification(text, keyring, strictKeyed);
-  };
-
-  const handleCorruptJsonl = () => {
-    const text = `${serializeChainJsonl(auditEntries)}\n{"seq":${auditEntries.length}, corrupted`;
-    setRawJsonlOverride(text);
-    void runVerification(text, keyring, strictKeyed);
-  };
-
-  const handleRestoreValid = () => {
-    setRawJsonlOverride(null);
-    void runVerification(serializeChainJsonl(auditEntries), keyring, strictKeyed);
   };
 
   return (
@@ -440,7 +516,12 @@ export default function App() {
       <TopBar
         activeView={activeView}
         onSelectView={setActiveView}
-        onRefreshLive={() => void loadFeeds(true)}
+        onRefreshLive={() => {
+          setOverviewCountdown(3);
+          void loadFeeds(true, false);
+          void loadFlights(true);
+          void loadVessels(true);
+        }}
         isRefreshing={isLoadingFeed}
       />
 
@@ -448,18 +529,30 @@ export default function App() {
         {activeView === 'overview' && (
           <OverviewView
             feed={feed}
+            flights={flights}
+            vessels={vessels}
             isLoading={isLoadingFeed}
             error={feedError}
             businessMode={businessMode}
             onChangeMode={setBusinessMode}
+            forecastHorizon={forecastHorizon}
+            onChangeForecastHorizon={setForecastHorizon}
             selectedHubId={selectedHubId}
             onSelectHub={handleSelectHub}
+            selectedStateAbbr={selectedStateAbbr}
+            onSelectState={setSelectedStateAbbr}
+            stateBusiness={stateBusiness}
+            predictedStateBusiness={predictedStateBusiness}
             activeLayers={activeLayers}
             onToggleLayer={handleToggleLayer}
             classicalPreds={classicalPreds}
             quantumPreds={quantumPreds}
             modeScores={modeScores}
             tippingPoints={tippingPoints}
+            autoRefresh={overviewAutoRefresh}
+            countdown={overviewCountdown}
+            syncCount={overviewSyncCount}
+            onToggleAutoRefresh={() => setOverviewAutoRefresh((v) => !v)}
             onOpenPredictors={() => setActiveView('predictors')}
           />
         )}
@@ -493,8 +586,12 @@ export default function App() {
             businessMode={businessMode}
             onChangeMode={setBusinessMode}
             solution={quboSolution}
-            onRunAnnealing={() => setQuboSeed((s) => s + 17)}
+            onRunAnnealing={() => void handleRunAnnealing()}
           />
+        )}
+
+        {activeView === 'stocks' && (
+          <StocksView signalsMap={signalsMap} />
         )}
 
         {activeView === 'audit' && (
@@ -507,12 +604,6 @@ export default function App() {
             verifyReport={verifyReport}
             onVerify={() => void runVerification(activeJsonl, keyring, strictKeyed)}
             onRotateKey={() => void handleRotateKey()}
-            onTamperPayload={handleTamperPayload}
-            onDropEntry={handleDropEntry}
-            onInjectUnkeyed={() => void handleInjectUnkeyed()}
-            onCorruptJsonl={handleCorruptJsonl}
-            onRestoreValid={handleRestoreValid}
-            isDirtyTest={rawJsonlOverride !== null}
           />
         )}
       </main>

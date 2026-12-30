@@ -12,12 +12,6 @@ interface AuditViewProps {
   verifyReport: AuditVerifyReport | null;
   onVerify: () => void;
   onRotateKey: () => void;
-  onTamperPayload: () => void;
-  onDropEntry: () => void;
-  onInjectUnkeyed: () => void;
-  onCorruptJsonl: () => void;
-  onRestoreValid: () => void;
-  isDirtyTest: boolean;
 }
 
 const EXIT_CODE_MEANINGS: { code: number; label: string; desc: string }[] = [
@@ -37,12 +31,6 @@ export function AuditView({
   verifyReport,
   onVerify,
   onRotateKey,
-  onTamperPayload,
-  onDropEntry,
-  onInjectUnkeyed,
-  onCorruptJsonl,
-  onRestoreValid,
-  isDirtyTest,
 }: AuditViewProps) {
   const [copied, setCopied] = useState(false);
 
@@ -61,7 +49,7 @@ export function AuditView({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'chokepoint-audit.jsonl';
+    a.download = 'quickpoint-audit.jsonl';
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -77,7 +65,7 @@ export function AuditView({
             HMAC-SHA-256 Audit Chain Verifier
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Parity with <span className="font-mono text-slate-300">chokepoint_audit.verify_cli</span>
+            Fail-closed HMAC-SHA-256 verifier
             <span aria-hidden="true" className="mx-2 text-slate-600">·</span>
             {entries.length} chained entries
             <span aria-hidden="true" className="mx-2 text-slate-600">·</span>
@@ -160,47 +148,23 @@ export function AuditView({
             </p>
           )}
 
-          {/* Fail-closed fault injection tests */}
-          <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-800/70 pt-4">
-            <span className="mr-1 text-xs text-slate-400">Fault tests:</span>
-            <button
-              type="button"
-              onClick={onTamperPayload}
-              className="rounded border border-slate-700 bg-slate-900/70 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
-            >
-              Tamper Entry
-            </button>
-            <button
-              type="button"
-              onClick={onDropEntry}
-              className="rounded border border-slate-700 bg-slate-900/70 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
-            >
-              Drop Entry
-            </button>
-            <button
-              type="button"
-              onClick={onInjectUnkeyed}
-              className="rounded border border-slate-700 bg-slate-900/70 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
-            >
-              Inject Unkeyed
-            </button>
-            <button
-              type="button"
-              onClick={onCorruptJsonl}
-              className="rounded border border-slate-700 bg-slate-900/70 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
-            >
-              Corrupt JSONL
-            </button>
-            {isDirtyTest && (
-              <button
-                type="button"
-                onClick={onRestoreValid}
-                className="rounded bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-950 hover:bg-white"
-              >
-                Restore Valid Log
-              </button>
-            )}
-          </div>
+          {/* Integrity guarantees enforced on verification */}
+          <dl className="mt-5 grid grid-cols-1 gap-3 border-t border-slate-800/70 pt-4 text-xs sm:grid-cols-3">
+            <div>
+              <dt className="text-slate-400">Hash Linking</dt>
+              <dd className="mt-0.5 font-mono text-slate-200">Sequential prev_hash</dd>
+            </div>
+            <div>
+              <dt className="text-slate-400">Signature Mode</dt>
+              <dd className="mt-0.5 font-mono text-slate-200">
+                {strictKeyed ? 'Strict HMAC-SHA-256' : 'Keyed + legacy SHA-256'}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-slate-400">Failure Policy</dt>
+              <dd className="mt-0.5 font-mono text-slate-200">Fail closed (exit 1–4)</dd>
+            </div>
+          </dl>
         </section>
 
         {/* --key-summary attribution */}

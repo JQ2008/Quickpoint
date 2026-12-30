@@ -167,7 +167,12 @@ export function OptimizerView({
                 Annealing Hamiltonian Convergence
               </h2>
               <p className="text-xs text-slate-400">
-                4 transverse-field replicas across 60 tunneling sweeps
+                4 annealing replicas across 60 sweeps
+                {solution.exactVerified
+                  ? solution.annealerMatchedExact
+                    ? ' · Exact optimum matched'
+                    : ' · Refined to exact optimum'
+                  : ''}
               </p>
             </div>
             <span className="font-mono text-xs text-cyan-300 tabular-nums">
@@ -258,7 +263,12 @@ export function OptimizerView({
                 <th className="px-3 py-2.5 text-right font-medium">Cost</th>
                 <th className="px-3 py-2.5 text-right font-medium">Raw Surge</th>
                 <th className="px-3 py-2.5 text-right font-medium">Mode Value</th>
-                <th className="px-3 py-2.5 text-right font-medium">Synergy</th>
+                <th
+                  className="px-3 py-2.5 text-right font-medium"
+                  title="Half of each active neighbor edge bonus; column sums to headline Synergy bonus"
+                >
+                  Synergy Share
+                </th>
                 <th className="py-2.5 pl-3 pr-4 text-right font-medium">Value / $k</th>
               </tr>
             </thead>

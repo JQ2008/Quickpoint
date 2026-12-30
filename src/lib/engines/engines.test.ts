@@ -140,6 +140,35 @@ test('tipping point phase and QUBO optimizer satisfy constraints and ordering', 
   const sol = solveQuboAnnealing(HUBS, scores, propagated, 70, 'all', 1.0, 42);
   assert.ok(sol.totalCost <= 70, `QUBO totalCost ${sol.totalCost} exceeded budget 70`);
   assert.ok(sol.selectedIds.length >= 2);
+  assert.equal(sol.exactVerified, true);
+  assert.equal(
+    sol.finalEnergy,
+    sol.energyHistory[sol.energyHistory.length - 1],
+    'finalEnergy must match last point of energyHistory',
+  );
+
+  // Verify feasible init, monotonic history, exact optimality, and synergy sum across tight & wide configs
+  for (const budget of [25, 50, 70, 95, 140, 200]) {
+    for (const mode of ['all', 'freight', 'rideshare'] as const) {
+      for (const synergy of [0, 1.0, 2.0]) {
+        const res = solveQuboAnnealing(HUBS, scores, propagated, budget, mode, synergy, 4096);
+        assert.ok(res.totalCost <= budget, `Budget ${budget} exceeded (${res.totalCost})`);
+        assert.equal(res.exactVerified, true);
+        assert.equal(res.finalEnergy, res.energyHistory[res.energyHistory.length - 1]);
+        for (let i = 1; i < res.energyHistory.length; i++) {
+          assert.ok(
+            res.energyHistory[i] <= res.energyHistory[i - 1] + 1e-6,
+            `energyHistory must be non-increasing: ${res.energyHistory[i - 1]} -> ${res.energyHistory[i]}`,
+          );
+        }
+        const sumSynShare = res.allocations.reduce((acc, a) => acc + a.synergyContribution, 0);
+        assert.ok(
+          Math.abs(sumSynShare - res.synergyBonus) <= 0.25,
+          `Synergy share sum (${sumSynShare}) must match synergyBonus (${res.synergyBonus})`,
+        );
+      }
+    }
+  }
 });
 
 test('HMAC-SHA-256 audit chain enforces rotation, strict-keyed, tamper, and exit codes 0-4', async () => {
@@ -242,3 +271,211 @@ test('HMAC-SHA-256 audit chain enforces rotation, strict-keyed, tamper, and exit
     4,
   );
 });
+
+test('stateBusiness scores all 50 states + DC (incl. AK & HI), ranks descending, and reacts to live surge', async () => {
+  const { businessColor, computeStateBusinessScores, normalizeAlaskaRing } = await import('./stateBusiness');
+
+  const calmScores: Record<string, number> = Object.fromEntries(HUBS.map((h) => [h.id, 25]));
+  const baseline = computeStateBusinessScores(calmScores, {}, [], 'all');
+
+  assert.equal(baseline.ranked.length, 51);
+  assert.ok(baseline.byAbbr.AK, 'expected Alaska (AK) in stateBusiness');
+  assert.ok(baseline.byAbbr.HI, 'expected Hawaii (HI) in stateBusiness');
+  for (let i = 0; i < baseline.ranked.length; i += 1) {
+    assert.equal(baseline.ranked[i].rank, i + 1);
+    if (i > 0) {
+      assert.ok(baseline.ranked[i - 1].score >= baseline.ranked[i].score);
+    }
+  }
+  assert.ok(baseline.byAbbr.CA.score > baseline.byAbbr.WY.score);
+  assert.ok(baseline.byAbbr.TX.score > baseline.byAbbr.MT.score);
+
+  const surgeScores: Record<string, number> = {
+    ...calmScores,
+    sfo: 94,
+    lax: 92,
+  };
+  const surged = computeStateBusinessScores(surgeScores, {}, [], 'all');
+  assert.ok(
+    surged.byAbbr.CA.score > baseline.byAbbr.CA.score + 8,
+    `expected CA surge lift (${surged.byAbbr.CA.score} vs ${baseline.byAbbr.CA.score})`,
+  );
+
+  const lowHex = businessColor(baseline.minScore, baseline.minScore, baseline.maxScore);
+  const highHex = businessColor(baseline.maxScore, baseline.minScore, baseline.maxScore);
+  assert.match(lowHex, /^#[0-9a-f]{6}$/i);
+  assert.match(highHex, /^#[0-9a-f]{6}$/i);
+  assert.notEqual(lowHex, highHex);
+
+  // Alaska Aleutian antimeridian normalization prevents horizontal world-spanning stripes
+  const normalized = normalizeAlaskaRing([
+    [-178.5, 51.8],
+    [179.2, 51.9],
+    [172.5, 52.9],
+  ]);
+  assert.deepEqual(normalized, [
+    [-178.5, 51.8],
+    [-180.8, 51.9],
+    [-187.5, 52.9],
+  ]);
+});
+
+test('computePredictedStateBusiness forecasts all 51 jurisdictions across h6/h24/h72 horizons', async () => {
+  const {
+    computePredictedStateBusiness,
+    computeStateBusinessScores,
+    predictedBusinessColor,
+  } = await import('./stateBusiness');
+
+  const calmScores: Record<string, number> = Object.fromEntries(HUBS.map((h) => [h.id, 30]));
+  const current = computeStateBusinessScores(calmScores, {}, [], 'all');
+  const mlp = trainMlpEpochs(createInitialMlpWeights(7), buildTrainingCorpus(32), 6, 0.1).weights;
+  const vqc = createInitialVqcParams();
+
+  const classicalPreds = Object.fromEntries(
+    HUBS.map((h) => [
+      h.id,
+      predictClassical(mlp, { air: 0.45, road: h.baseRoadStress, weather: 0.35, shipping: h.baseShippingStress, spillover: 0.4 }),
+    ]),
+  );
+  const quantumPreds = Object.fromEntries(
+    HUBS.map((h) => [
+      h.id,
+      predictQuantum(vqc, { air: 0.45, road: h.baseRoadStress, weather: 0.35, shipping: h.baseShippingStress, spillover: 0.4 }),
+    ]),
+  );
+
+  for (const horizon of ['h6', 'h24', 'h72'] as const) {
+    const res = computePredictedStateBusiness(current, classicalPreds, quantumPreds, horizon, 'all');
+    assert.equal(res.ranked.length, 51);
+    assert.ok(res.byAbbr.AK);
+    assert.ok(res.byAbbr.HI);
+    for (let i = 0; i < res.ranked.length; i += 1) {
+      assert.equal(res.ranked[i].rank, i + 1);
+      assert.equal(res.ranked[i].horizon, horizon);
+      if (i > 0) {
+        assert.ok(res.ranked[i - 1].score >= res.ranked[i].score);
+      }
+      const expectedDelta = Number((res.ranked[i].score - res.ranked[i].currentScore).toFixed(1));
+      assert.equal(res.ranked[i].delta, expectedDelta);
+    }
+    const lowHex = predictedBusinessColor(res.minScore, res.minScore, res.maxScore);
+    const highHex = predictedBusinessColor(res.maxScore, res.minScore, res.maxScore);
+    assert.match(lowHex, /^#[0-9a-f]{6}$/i);
+    assert.match(highHex, /^#[0-9a-f]{6}$/i);
+    assert.notEqual(lowHex, highHex);
+  }
+});
+
+test('vessels engine classifies AIS codes, parses Open Waters GeoJSON, and samples evenly across regions', async () => {
+  const { classifyAisVesselType, parseOpenWatersFeatures, sampleVesselsEvenly } = await import('./vessels');
+
+  assert.equal(classifyAisVesselType(70).category, 'cargo');
+  assert.equal(classifyAisVesselType(82).category, 'tanker');
+  assert.equal(classifyAisVesselType(60).category, 'passenger');
+  assert.equal(classifyAisVesselType(31).category, 'tug');
+  assert.equal(classifyAisVesselType(30).category, 'fishing');
+  assert.equal(classifyAisVesselType(37).category, 'sailing');
+
+  const parsed = parseOpenWatersFeatures(
+    [
+      {
+        geometry: { type: 'Point', coordinates: [-149.9, 61.22] },
+        properties: { mmsi: 367000111, name: 'ALASKA STAR', type: 70, sog: 12.4, cog: 375, length: 185, destination: 'ANCHORAGE' },
+      },
+      {
+        geometry: { type: 'Point', coordinates: [999, 21.3] },
+        properties: { mmsi: 999999999 },
+      },
+      {
+        geometry: { type: 'Point', coordinates: [-157.87, 21.31] },
+        properties: { mmsi: 367000222, name: 'MAUI EXPRESS', type: 60, sog: 18.2, cog: -15, length: 92 },
+      },
+    ],
+    'Anchorage / Alaska',
+  );
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].category, 'cargo');
+  assert.equal(parsed[0].headingDeg, 15);
+  assert.equal(parsed[1].headingDeg, 345);
+
+  const synthetic = [
+    ...Array.from({ length: 10 }, (_, i) => ({
+      ...parsed[0],
+      mmsi: `ak-${i}`,
+      region: 'Anchorage / Alaska',
+      speedKt: i,
+    })),
+    ...Array.from({ length: 10 }, (_, i) => ({
+      ...parsed[1],
+      mmsi: `hi-${i}`,
+      region: 'Honolulu / Hawaii',
+      speedKt: i + 1,
+    })),
+  ];
+  const sampled = sampleVesselsEvenly(synthetic, 6);
+  assert.equal(sampled.length, 6);
+  assert.equal(sampled.filter((v) => v.region === 'Anchorage / Alaska').length, 3);
+  assert.equal(sampled.filter((v) => v.region === 'Honolulu / Hawaii').length, 3);
+});
+
+test('stocks engine parses Yahoo chart JSON and classifies rise/fall momentum with disruption sensitivity', async () => {
+  const { averageDisruptionSignals, computeStockPrediction, parseYahooChart, TRACKED_STOCKS } =
+    await import('./stocks');
+
+  const dalDef = TRACKED_STOCKS.find((s) => s.symbol === 'DAL')!;
+  const risingQuote = parseYahooChart(dalDef, {
+    chart: {
+      result: [
+        {
+          meta: {
+            symbol: 'DAL',
+            regularMarketPrice: 86.4,
+            previousClose: 83.2,
+            regularMarketDayHigh: 86.6,
+            regularMarketDayLow: 83.1,
+            regularMarketVolume: 2450000,
+            regularMarketTime: 1798641000,
+            currency: 'USD',
+          },
+          indicators: {
+            quote: [{ close: [81.0, 81.8, 82.5, 83.2, 84.1, 84.9, 85.7, 86.4] }],
+          },
+        },
+      ],
+    },
+  });
+  assert.ok(risingQuote);
+  assert.equal(risingQuote.symbol, 'DAL');
+  assert.ok(risingQuote.changePct > 3);
+
+  const calmDisruption = averageDisruptionSignals({
+    nyc: { air: 0.1, road: 0.25, weather: 0.1, shipping: 0.2, spillover: 0.1 },
+  });
+  const risePred = computeStockPrediction(risingQuote, calmDisruption);
+  assert.equal(risePred.signal, 'RISE');
+  assert.ok(risePred.expectedReturnPct > 0);
+  assert.ok(risePred.confidence >= 42 && risePred.confidence <= 95);
+
+  const fallingQuote = {
+    ...risingQuote,
+    price: 79.1,
+    change: -4.1,
+    changePct: -4.93,
+    dayHigh: 84.0,
+    dayLow: 79.0,
+    sparkline: [85.0, 84.4, 83.5, 82.8, 81.9, 80.7, 79.8, 79.1],
+  };
+  const severeDisruption = averageDisruptionSignals({
+    nyc: { air: 0.9, road: 0.85, weather: 0.85, shipping: 0.8, spillover: 0.7 },
+  });
+  const fallPred = computeStockPrediction(fallingQuote, severeDisruption);
+  assert.equal(fallPred.signal, 'FALL');
+  assert.ok(fallPred.expectedReturnPct < 0);
+  assert.ok(fallPred.disruptionImpact < 0, 'airlines should see negative impact under severe air/weather delays');
+
+  assert.equal(parseYahooChart(dalDef, {}), null);
+});
+
+
+

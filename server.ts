@@ -3,15 +3,33 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
+import { WEATHER_ANCHORS } from './src/data/geoData';
 import { HUBS } from './src/data/hubs';
 import { propagateSpillover } from './src/lib/engines/physics';
 import {
+  parseYahooChart,
+  TRACKED_STOCKS,
+  YahooChartResponse,
+} from './src/lib/engines/stocks';
+import {
+  OpenWatersFeature,
+  parseOpenWatersFeatures,
+  sampleVesselsEvenly,
+} from './src/lib/engines/vessels';
+import {
   HubLiveObservation,
+  LiveAircraft,
   LiveAirDelay,
   LiveFeedPayload,
+  LiveFlightsPayload,
   LiveMarineReading,
+  LiveStocksPayload,
+  LiveVessel,
+  LiveVesselsPayload,
   LiveWeatherReading,
+  RegionalWeatherPoint,
   SignalVector,
+  StockQuote,
   WeatherAlert,
 } from './src/types/chokepoint';
 
@@ -22,9 +40,20 @@ const PORT = Number(process.env.PORT || 3000);
 const APP_VERSION = '0.6.0';
 const STARTED_AT = Date.now();
 const CACHE_TTL_MS = 120_000;
+const FLIGHTS_CACHE_TTL_MS = 25_000;
+const VESSELS_CACHE_TTL_MS = 120_000;
+const STOCKS_CACHE_TTL_MS = 2_500;
+const STOCK_HISTORY_TTL_MS = 120_000;
 
 let cachedPayload: LiveFeedPayload | null = null;
 let cacheTimestamp = 0;
+let cachedFlights: LiveFlightsPayload | null = null;
+let flightsCacheTimestamp = 0;
+let cachedVessels: LiveVesselsPayload | null = null;
+let vesselsCacheTimestamp = 0;
+let cachedStocks: LiveStocksPayload | null = null;
+let stocksCacheTimestamp = 0;
+const stockSparklineCache = new Map<string, { points: number[]; updatedAt: number }>();
 
 function clamp01(x: number): number {
   return Math.max(0, Math.min(1, x));
@@ -137,8 +166,9 @@ async function fetchLiveFeeds(force = false): Promise<LiveFeedPayload> {
     nwsAlerts: 'unavailable',
   };
 
-  const lats = HUBS.map((h) => h.lat.toFixed(3)).join(',');
-  const lons = HUBS.map((h) => h.lon.toFixed(3)).join(',');
+  const allWxPoints = [...HUBS, ...WEATHER_ANCHORS];
+  const lats = allWxPoints.map((h) => h.lat.toFixed(3)).join(',');
+  const lons = allWxPoints.map((h) => h.lon.toFixed(3)).join(',');
   const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}&current=temperature_2m,wind_speed_10m,wind_gusts_10m,precipitation,weather_code&timezone=UTC`;
 
   const portHubs = HUBS.filter((h) => h.isPort && h.marineLat !== undefined && h.marineLon !== undefined);
@@ -149,7 +179,7 @@ async function fetchLiveFeeds(force = false): Promise<LiveFeedPayload> {
   const faaUrl = 'https://nasstatus.faa.gov/api/airport-status-information';
   const nwsUrl = 'https://api.weather.gov/alerts/active?status=actual&severity=Severe,Extreme';
 
-  const uaHeaders = { 'User-Agent': 'ChokepointApp/0.6 (local-monitor)' };
+  const uaHeaders = { 'User-Agent': 'QuickpointApp/1.0 (local-monitor)' };
 
   const [weatherRes, marineRes, faaRes, nwsRes] = await Promise.allSettled([
     fetchWithTimeout(weatherUrl),
@@ -158,25 +188,44 @@ async function fetchLiveFeeds(force = false): Promise<LiveFeedPayload> {
     fetchWithTimeout(nwsUrl, uaHeaders),
   ]);
 
-  // 1. Parse Open-Meteo Weather
+  // 1. Parse Open-Meteo Weather (hubs + 14 interior weather anchors)
   const weatherByHub: Record<string, LiveWeatherReading> = {};
+  const regionalWeather: RegionalWeatherPoint[] = [];
   if (weatherRes.status === 'fulfilled' && weatherRes.value.ok) {
     try {
       const json = (await weatherRes.value.json()) as unknown;
       const arr = Array.isArray(json) ? json : [json];
       arr.forEach((item, idx) => {
-        const hub = HUBS[idx];
         const cur = (item as { current?: Record<string, number> })?.current;
-        if (hub && cur) {
-          const code = Number(cur.weather_code ?? 0);
-          weatherByHub[hub.id] = {
-            tempC: Number((cur.temperature_2m ?? 14).toFixed(1)),
-            windKmh: Number((cur.wind_speed_10m ?? 12).toFixed(1)),
-            gustsKmh: Number((cur.wind_gusts_10m ?? 20).toFixed(1)),
-            precipMm: Number((cur.precipitation ?? 0).toFixed(2)),
-            weatherCode: code,
-            conditionLabel: wmoCodeToLabel(code),
-          };
+        if (!cur) return;
+        const code = Number(cur.weather_code ?? 0);
+        const reading: LiveWeatherReading = {
+          tempC: Number((cur.temperature_2m ?? 14).toFixed(1)),
+          windKmh: Number((cur.wind_speed_10m ?? 12).toFixed(1)),
+          gustsKmh: Number((cur.wind_gusts_10m ?? 20).toFixed(1)),
+          precipMm: Number((cur.precipitation ?? 0).toFixed(2)),
+          weatherCode: code,
+          conditionLabel: wmoCodeToLabel(code),
+        };
+        if (idx < HUBS.length) {
+          weatherByHub[HUBS[idx].id] = reading;
+        } else {
+          const anchor = WEATHER_ANCHORS[idx - HUBS.length];
+          if (anchor) {
+            regionalWeather.push({
+              id: anchor.id,
+              name: anchor.name,
+              state: anchor.state,
+              lat: anchor.lat,
+              lon: anchor.lon,
+              tempC: reading.tempC,
+              windKmh: reading.windKmh,
+              precipMm: reading.precipMm,
+              weatherCode: reading.weatherCode,
+              conditionLabel: reading.conditionLabel,
+              severity: Number(computeWeatherSeverity(reading).toFixed(3)),
+            });
+          }
         }
       });
       sources.openMeteo = Object.keys(weatherByHub).length === HUBS.length ? 'ok' : 'degraded';
@@ -340,11 +389,257 @@ async function fetchLiveFeeds(force = false): Promise<LiveFeedPayload> {
     observations,
     alerts,
     faaDelayCount: Object.keys(faaDelays).length,
+    faaDelays,
+    regionalWeather,
     notes,
   };
 
   cachedPayload = payload;
   cacheTimestamp = Date.now();
+  return payload;
+}
+
+const FLIGHT_SECTORS: [number, number][] = [
+  [36.8, -119.5],  // California / Southwest
+  [46.5, -120.5],  // Pacific Northwest
+  [39.8, -105.5],  // Mountain West
+  [34.5, -96.0],   // South Central / Plains
+  [42.0, -86.5],   // Midwest / Great Lakes
+  [36.5, -77.5],   // East Coast / Southeast
+  [61.218, -149.9], // Alaska (Anchorage / Southcentral)
+  [21.307, -157.858], // Hawaii (Oahu / Islands)
+];
+
+const MAX_DISPLAY_AIRCRAFT = 210;
+
+interface AdsbLolAircraft {
+  hex?: string;
+  flight?: string;
+  r?: string;
+  t?: string;
+  lat?: number;
+  lon?: number;
+  alt_baro?: number | string;
+  gs?: number;
+  track?: number;
+  baro_rate?: number;
+}
+
+async function fetchLiveFlights(force = false): Promise<LiveFlightsPayload> {
+  if (!force && cachedFlights && Date.now() - flightsCacheTimestamp < FLIGHTS_CACHE_TTL_MS) {
+    return cachedFlights;
+  }
+
+  const uaHeaders = { 'User-Agent': 'QuickpointApp/1.0 (local-monitor)' };
+  const results = await Promise.allSettled(
+    FLIGHT_SECTORS.map(([lat, lon]) =>
+      fetchWithTimeout(`https://api.adsb.lol/v2/point/${lat}/${lon}/250`, uaHeaders, 6000),
+    ),
+  );
+
+  const byHex = new Map<string, LiveAircraft>();
+  let anySucceeded = false;
+
+  for (const res of results) {
+    if (res.status !== 'fulfilled' || !res.value.ok) continue;
+    anySucceeded = true;
+    try {
+      const json = (await res.value.json()) as { ac?: AdsbLolAircraft[] };
+      const list = Array.isArray(json.ac) ? json.ac : [];
+      for (const ac of list) {
+        if (!ac.hex || byHex.has(ac.hex)) continue;
+        const callsign = typeof ac.flight === 'string' ? ac.flight.trim() : '';
+        if (!callsign) continue;
+        if (typeof ac.alt_baro !== 'number' || !Number.isFinite(ac.alt_baro) || ac.alt_baro <= 1000) {
+          continue;
+        }
+        if (typeof ac.lat !== 'number' || typeof ac.lon !== 'number') continue;
+        if (!Number.isFinite(ac.lat) || !Number.isFinite(ac.lon)) continue;
+        const inContiguous = ac.lat >= 24 && ac.lat <= 49.5 && ac.lon >= -125.5 && ac.lon <= -66.5;
+        const inAlaska = ac.lat >= 51 && ac.lat <= 72 && ac.lon >= -179 && ac.lon <= -129;
+        const inHawaii = ac.lat >= 18 && ac.lat <= 23 && ac.lon >= -162 && ac.lon <= -154;
+        if (!inContiguous && !inAlaska && !inHawaii) continue;
+
+        byHex.set(ac.hex, {
+          hex: ac.hex,
+          callsign,
+          type: typeof ac.t === 'string' && ac.t.trim() ? ac.t.trim() : 'N/A',
+          registration: typeof ac.r === 'string' && ac.r.trim() ? ac.r.trim() : '—',
+          lat: Number(ac.lat.toFixed(4)),
+          lon: Number(ac.lon.toFixed(4)),
+          altitudeFt: Math.round(ac.alt_baro),
+          groundSpeedKt: typeof ac.gs === 'number' && Number.isFinite(ac.gs) ? Math.round(ac.gs) : 0,
+          headingDeg: typeof ac.track === 'number' && Number.isFinite(ac.track) ? Math.round(ac.track) : 0,
+          verticalRateFpm:
+            typeof ac.baro_rate === 'number' && Number.isFinite(ac.baro_rate) ? Math.round(ac.baro_rate) : 0,
+        });
+      }
+    } catch {
+      // Ignore individual malformed sector response
+    }
+  }
+
+  const allAircraft = Array.from(byHex.values());
+  const totalObserved = allAircraft.length;
+
+  let aircraft: LiveAircraft[];
+  if (totalObserved <= MAX_DISPLAY_AIRCRAFT) {
+    aircraft = allAircraft;
+  } else {
+    // Sort deterministically by longitude bucket & hex, then sample evenly across the US
+    allAircraft.sort((a, b) => {
+      const lonDiff = Math.round(a.lon * 2) - Math.round(b.lon * 2);
+      if (lonDiff !== 0) return lonDiff;
+      return a.lat - b.lat;
+    });
+    const stride = totalObserved / MAX_DISPLAY_AIRCRAFT;
+    aircraft = [];
+    for (let i = 0; i < MAX_DISPLAY_AIRCRAFT; i += 1) {
+      aircraft.push(allAircraft[Math.floor(i * stride)]);
+    }
+  }
+
+  const payload: LiveFlightsPayload = {
+    fetchedAt: new Date().toISOString(),
+    source: anySucceeded ? 'adsb-lol-live' : 'unavailable',
+    totalObserved,
+    aircraft,
+  };
+
+  if (anySucceeded) {
+    cachedFlights = payload;
+    flightsCacheTimestamp = Date.now();
+  }
+  return payload;
+}
+
+const VESSEL_SECTORS: { name: string; bbox: string }[] = [
+  { name: 'LA / Long Beach', bbox: '33.0,-119.0,34.4,-117.4' },
+  { name: 'SF Bay', bbox: '37.2,-123.0,38.4,-121.8' },
+  { name: 'Seattle / Puget Sound', bbox: '47.0,-123.2,48.3,-122.0' },
+  { name: 'NY / NJ Harbor', bbox: '40.2,-74.5,41.2,-73.2' },
+  { name: 'Miami / South FL', bbox: '25.4,-80.5,26.6,-79.6' },
+  { name: 'Houston / Galveston', bbox: '29.0,-95.5,30.1,-94.4' },
+  { name: 'Savannah / Charleston', bbox: '31.7,-81.4,32.9,-79.7' },
+  { name: 'New Orleans / Gulf', bbox: '28.8,-90.5,30.2,-89.0' },
+  { name: 'Anchorage / Alaska', bbox: '59.8,-152.5,61.6,-148.5' },
+  { name: 'Honolulu / Hawaii', bbox: '20.8,-158.4,21.8,-157.4' },
+];
+
+const MAX_DISPLAY_VESSELS = 220;
+
+async function fetchLiveVessels(force = false): Promise<LiveVesselsPayload> {
+  if (!force && cachedVessels && Date.now() - vesselsCacheTimestamp < VESSELS_CACHE_TTL_MS) {
+    return cachedVessels;
+  }
+
+  const uaHeaders = { 'User-Agent': 'QuickpointApp/1.0 (local-monitor)' };
+  const results = await Promise.allSettled(
+    VESSEL_SECTORS.map((sec) =>
+      fetchWithTimeout(
+        `https://ais.openwaters.io/v1/vessels?bbox=${sec.bbox}`,
+        uaHeaders,
+        7000,
+      ).then(async (res) => ({
+        name: sec.name,
+        ok: res.ok,
+        status: res.status,
+        data: res.ok ? ((await res.json()) as { features?: OpenWatersFeature[] }) : null,
+      })),
+    ),
+  );
+
+  const byMmsi = new Map<string, LiveVessel>();
+  const regionCounts: Record<string, number> = {};
+  let anySucceeded = false;
+
+  for (const res of results) {
+    if (res.status !== 'fulfilled' || !res.value.ok || !res.value.data) continue;
+    anySucceeded = true;
+    const rawFeatures = Array.isArray(res.value.data.features) ? res.value.data.features : [];
+    const parsed = parseOpenWatersFeatures(rawFeatures, res.value.name);
+    regionCounts[res.value.name] = parsed.length;
+    for (const v of parsed) {
+      if (!byMmsi.has(v.mmsi)) {
+        byMmsi.set(v.mmsi, v);
+      }
+    }
+  }
+
+  if (!anySucceeded && cachedVessels) {
+    // Preserve previous live snapshot if anonymous rate limit briefly triggers
+    return cachedVessels;
+  }
+
+  const allVessels = Array.from(byMmsi.values());
+  const payload: LiveVesselsPayload = {
+    fetchedAt: new Date().toISOString(),
+    source: anySucceeded ? 'openwaters-ais-live' : 'unavailable',
+    totalObserved: allVessels.length,
+    regionCounts,
+    vessels: sampleVesselsEvenly(allVessels, MAX_DISPLAY_VESSELS),
+  };
+
+  if (anySucceeded) {
+    cachedVessels = payload;
+    vesselsCacheTimestamp = Date.now();
+  }
+  return payload;
+}
+
+async function fetchLiveStocks(force = false): Promise<LiveStocksPayload> {
+  if (!force && cachedStocks && Date.now() - stocksCacheTimestamp < STOCKS_CACHE_TTL_MS) {
+    return cachedStocks;
+  }
+
+  const now = Date.now();
+  const uaHeaders = { 'User-Agent': 'Mozilla/5.0 (compatible; QuickpointMonitor/1.0)' };
+  const prevBySymbol = new Map<string, StockQuote>();
+  for (const q of cachedStocks?.quotes ?? []) prevBySymbol.set(q.symbol, q);
+
+  const results = await Promise.allSettled(
+    TRACKED_STOCKS.map(async (def) => {
+      const cachedHist = stockSparklineCache.get(def.symbol);
+      const needHistory = force || !cachedHist || now - cachedHist.updatedAt > STOCK_HISTORY_TTL_MS;
+      const range = needHistory ? '5d' : '1d';
+      const interval = needHistory ? '15m' : '1m';
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(def.symbol)}?interval=${interval}&range=${range}`;
+      const res = await fetchWithTimeout(url, uaHeaders, 4500);
+      if (!res.ok) return null;
+      const data = (await res.json()) as YahooChartResponse;
+      const parsed = parseYahooChart(def, data, cachedHist?.points ?? []);
+      if (parsed && needHistory && parsed.sparkline.length >= 6) {
+        stockSparklineCache.set(def.symbol, { points: parsed.sparkline, updatedAt: now });
+      }
+      return parsed;
+    }),
+  );
+
+  const quotes: StockQuote[] = [];
+  let anySucceeded = false;
+
+  for (let i = 0; i < TRACKED_STOCKS.length; i += 1) {
+    const def = TRACKED_STOCKS[i];
+    const r = results[i];
+    if (r.status === 'fulfilled' && r.value) {
+      anySucceeded = true;
+      quotes.push(r.value);
+    } else {
+      const fallback = prevBySymbol.get(def.symbol);
+      if (fallback) quotes.push(fallback);
+    }
+  }
+
+  const payload: LiveStocksPayload = {
+    fetchedAt: new Date().toISOString(),
+    source: anySucceeded ? 'yahoo-finance-live' : cachedStocks?.source ?? 'unavailable',
+    quotes,
+  };
+
+  if (anySucceeded) {
+    cachedStocks = payload;
+    stocksCacheTimestamp = Date.now();
+  }
   return payload;
 }
 
@@ -372,6 +667,54 @@ async function startServer() {
       res.status(503).json({
         error: 'Unable to aggregate multimodal feeds.',
       });
+    }
+  });
+
+  app.get('/api/flights', async (req, res) => {
+    try {
+      const force = req.query.force === '1';
+      const data = await fetchLiveFlights(force);
+      res.json(data);
+    } catch {
+      res.json({
+        fetchedAt: new Date().toISOString(),
+        source: 'unavailable',
+        totalObserved: 0,
+        aircraft: [],
+      } satisfies LiveFlightsPayload);
+    }
+  });
+
+  app.get('/api/vessels', async (req, res) => {
+    try {
+      const force = req.query.force === '1';
+      const data = await fetchLiveVessels(force);
+      res.json(data);
+    } catch {
+      res.json({
+        fetchedAt: new Date().toISOString(),
+        source: 'unavailable',
+        totalObserved: 0,
+        regionCounts: {},
+        vessels: [],
+      } satisfies LiveVesselsPayload);
+    }
+  });
+
+  app.get('/api/stocks', async (req, res) => {
+    try {
+      const force = req.query.force === '1';
+      const data = await fetchLiveStocks(force);
+      res.json(data);
+    } catch {
+      res.json(
+        cachedStocks ??
+          ({
+            fetchedAt: new Date().toISOString(),
+            source: 'unavailable',
+            quotes: [],
+          } satisfies LiveStocksPayload),
+      );
     }
   });
 
@@ -441,11 +784,11 @@ export function injectQuery(url) { return url; }
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Chokepoint server listening on http://localhost:${PORT}`);
+    console.log(`Quickpoint server listening on http://localhost:${PORT}`);
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start Chokepoint server:', err);
+  console.error('Failed to start Quickpoint server:', err);
   process.exit(1);
 });

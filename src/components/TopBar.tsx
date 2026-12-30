@@ -12,6 +12,7 @@ const NAV_ITEMS: { id: ViewTab; label: string }[] = [
   { id: 'overview', label: 'Overview' },
   { id: 'predictors', label: 'Predictors' },
   { id: 'optimizer', label: 'Optimizer' },
+  { id: 'stocks', label: 'Stocks' },
   { id: 'audit', label: 'Audit' },
 ];
 
@@ -30,7 +31,7 @@ export function TopBar({
           onClick={() => onSelectView('overview')}
           className="text-lg font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 rounded"
         >
-          Chokepoint
+          Quickpoint
         </button>
 
         {/* Zone 2: Clean single-line navigation links (desktop/tablet) */}
