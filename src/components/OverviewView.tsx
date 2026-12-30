@@ -151,13 +151,17 @@ export function OverviewView({
               </>
             )}
             <span aria-hidden="true" className="mx-2 text-slate-600">·</span>
-            {flights?.source === 'adsb-lol-live'
-              ? `${flights.totalObserved.toLocaleString()} flights`
-              : feed?.feedMode === 'live'
-                ? 'Live feeds'
-                : feed?.feedMode === 'partial'
-                  ? 'Live + baseline'
-                  : 'Baseline model'}
+            {feed?.feedMode === 'live'
+              ? 'Live'
+              : feed?.feedMode === 'partial'
+                ? 'Live + baseline'
+                : 'Baseline'}
+            {flights?.source === 'adsb-lol-live' && (
+              <>
+                <span aria-hidden="true" className="mx-2 text-slate-600">·</span>
+                {`${flights.totalObserved.toLocaleString()} flights`}
+              </>
+            )}
             {vessels?.source === 'openwaters-ais-live' && (
               <>
                 <span aria-hidden="true" className="mx-2 text-slate-600">·</span>

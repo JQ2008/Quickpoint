@@ -25,10 +25,9 @@ Quickpoint combines live, no-key public transportation, weather, satellite, mari
   - Tracks 16 live quotes via Yahoo Finance (`GET /api/stocks`) with 5-day sparklines, momentum-based `RISE` / `HOLD` / `FALL` indicators linked to disruption signals, **Auto 3s** refresh with countdown, and manual **Refresh Now**.
   - *Informational model only — not financial advice.*
 
-- **Audit (`HMAC-SHA-256 Hash-Chained Log`)**
-  - Sequential `prev_hash` links, monotonic sequence numbers, `--strict-keyed` verification, key rotation with retired-key fallback attribution, fail-closed exit codes (`0–4`), JSONL copy, and export (`quickpoint-audit.jsonl`).
+- **Audit (`Server-Signed HMAC-SHA-256 Hash-Chained Log`)**
+  - Server-side HMAC-SHA-256 signing and verification (no signing secrets ever leave the backend), append-only JSONL persistence (`data/audit.jsonl`), sequential `prev_hash` links, monotonic sequence numbers, `--strict-keyed` verification, key rotation with retired-key fallback attribution, fail-closed exit codes (`0–4`), JSONL copy, and export (`quickpoint-audit.jsonl`).
   - Includes `ingest_snapshot`, `model_forecast`, `model_retrain`, `qubo_allocation`, and `key_rotation` events.
-  - *Note: In this standalone build, audit signing uses a client-side demo key label (no personal API keys are stored). For regulated production compliance, move HMAC signing server-side using a secret environment variable.*
 
 ## Live Data Sources (No API Keys Required)
 
@@ -73,13 +72,20 @@ The server listens on `http://localhost:3000` (configurable via `PORT`). No API 
 | `GET /api/flights` | Live aircraft positions across US airspace |
 | `GET /api/vessels` | Live AIS vessel positions around US coasts and ports |
 | `GET /api/stocks` | Live stock quotes and 5-day trend series |
+| `GET /api/audit` | Server-managed audit ledger, key metadata, and verification report |
+| `POST /api/audit/events` | Sign and append a validated audit event server-side |
+| `POST /api/audit/verify` | Verify the server ledger (or submitted JSONL) with fail-closed exit codes |
+| `POST /api/audit/rotate-key` | Rotate server HMAC signing key while retaining retired fallback keys |
+
+All `/api/*` endpoints enforce per-IP sliding-window rate limits, and `?force=1` cache bypass requests have a 10-second per-IP cooldown.
 
 ## Environment Variables
 
-Optional runtime variables (no secrets required):
+Optional runtime variables (no secrets required to try locally):
 
 - `PORT` — server port (default `3000`)
 - `NODE_ENV` — set to `production` to serve built assets from `dist/`
+- `AUDIT_HMAC_KEY` — optional server-side HMAC-SHA-256 signing key for persistent verification of `data/audit.jsonl` across server restarts (if omitted, the server generates an ephemeral cryptographically random key in memory)
 
 `.env.example` contains template placeholders only; `.env*` files are ignored by `.gitignore`.
 

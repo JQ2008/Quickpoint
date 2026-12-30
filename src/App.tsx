@@ -1,11 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HUBS } from './data/hubs';
-import {
-  appendAuditEntry,
-  KeyringConfig,
-  serializeChainJsonl,
-  verifyAuditChainJsonl,
-} from './lib/engines/audit';
+import { serializeChainJsonl } from './lib/engines/audit';
 import {
   buildTrainingCorpus,
   createInitialMlpWeights,
@@ -82,11 +77,14 @@ const DEFAULT_SIGNAL: SignalVector = {
   spillover: 0.3,
 };
 
-const INITIAL_KEYRING: KeyringConfig = {
-  activeKeyId: 'k1-2026q4',
-  activeSecret: 'quickpoint-demo-active-hmac-key-v1',
-  previousKeys: [],
-};
+interface ServerAuditState {
+  entries: AuditEntry[];
+  activeKeyId: string;
+  retiredKeyCount: number;
+  keySource: 'env' | 'ephemeral';
+  storageMode: 'file' | 'memory';
+  verifyReport: AuditVerifyReport | null;
+}
 
 export default function App() {
   const [activeView, setActiveView] = useState<ViewTab>('overview');
@@ -134,12 +132,14 @@ export default function App() {
   const [quboSynergy, setQuboSynergy] = useState<number>(1.0);
   const [quboSeed, setQuboSeed] = useState<number>(4096);
 
-  // HMAC-SHA-256 audit chain state
-  const [keyring, setKeyring] = useState<KeyringConfig>(INITIAL_KEYRING);
+  // Server-authoritative HMAC-SHA-256 audit chain state (no signing secrets in browser)
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
+  const [activeKeyId, setActiveKeyId] = useState<string>('k1-runtime');
+  const [retiredKeyCount, setRetiredKeyCount] = useState<number>(0);
+  const [keySource, setKeySource] = useState<'env' | 'ephemeral'>('ephemeral');
+  const [storageMode, setStorageMode] = useState<'file' | 'memory'>('file');
   const [strictKeyed, setStrictKeyed] = useState<boolean>(true);
   const [verifyReport, setVerifyReport] = useState<AuditVerifyReport | null>(null);
-  const keyRotationCounter = useRef<number>(1);
   const auditInitialized = useRef<boolean>(false);
 
   const activeJsonl = useMemo(
@@ -147,17 +147,52 @@ export default function App() {
     [auditEntries],
   );
 
-  const runVerification = useCallback(
-    async (jsonlToCheck: string, ring: KeyringConfig, strict: boolean) => {
-      const report = await verifyAuditChainJsonl(jsonlToCheck, {
-        activeKey: { keyId: ring.activeKeyId, secret: ring.activeSecret },
-        previousKeys: ring.previousKeys,
-        strictKeyed: strict,
-      });
-      setVerifyReport(report);
+  const applyServerAudit = useCallback((data: ServerAuditState) => {
+    setAuditEntries(data.entries);
+    setActiveKeyId(data.activeKeyId);
+    setRetiredKeyCount(data.retiredKeyCount);
+    setKeySource(data.keySource);
+    setStorageMode(data.storageMode);
+    if (data.verifyReport) setVerifyReport(data.verifyReport);
+  }, []);
+
+  const recordServerAuditEvent = useCallback(
+    async (event: {
+      event_type: 'ingest_snapshot' | 'model_forecast' | 'model_retrain' | 'qubo_allocation';
+      hub_id: string;
+      summary: string;
+      payload: Record<string, string | number | boolean>;
+    }) => {
+      try {
+        const res = await fetch('/api/audit/events', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(event),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as ServerAuditState;
+        applyServerAudit(data);
+      } catch {
+        // Non-fatal: keep existing verified ledger visible
+      }
     },
-    [],
+    [applyServerAudit],
   );
+
+  const runVerification = useCallback(async (strict: boolean) => {
+    try {
+      const res = await fetch('/api/audit/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ strictKeyed: strict }),
+      });
+      if (!res.ok) return;
+      const report = (await res.json()) as AuditVerifyReport;
+      setVerifyReport(report);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
 
   const [overviewAutoRefresh, setOverviewAutoRefresh] = useState<boolean>(true);
   const [overviewCountdown, setOverviewCountdown] = useState<number>(3);
@@ -175,71 +210,63 @@ export default function App() {
         const payload = (await res.json()) as LiveFeedPayload;
         setFeed(payload);
 
-        // Append tamper-evident ingest snapshot to audit chain
-        const peakEntry = HUBS.reduce((best, h) => {
-          const s = payload.observations[h.id]?.signals;
-          const total = s ? s.air + s.road + s.weather + s.shipping : 0;
-          return total > best.total ? { id: h.id, total } : best;
-        }, { id: 'nyc', total: -1 });
+        const peakEntry = HUBS.reduce(
+          (best, h) => {
+            const s = payload.observations[h.id]?.signals;
+            const total = s ? s.air + s.road + s.weather + s.shipping : 0;
+            return total > best.total ? { id: h.id, total } : best;
+          },
+          { id: 'nyc', total: -1 },
+        );
 
-        setAuditEntries((prev) => {
-          // Initialize asynchronously outside setState for clean crypto
+        // Hydrate server-signed audit ledger on first load; record manual refreshes server-side
+        if (!auditInitialized.current) {
+          auditInitialized.current = true;
           void (async () => {
-            if (!auditInitialized.current) {
-              auditInitialized.current = true;
-              const e0 = await appendAuditEntry(
-                [],
-                {
-                  event_type: 'ingest_snapshot',
-                  hub_id: peakEntry.id,
-                  summary: `Live feed sync (${payload.feedMode}, ${payload.faaDelayCount} FAA delays)`,
-                  payload: {
-                    feed_mode: payload.feedMode,
-                    faa_delays: payload.faaDelayCount,
-                    open_meteo: payload.sources.openMeteo,
-                    marine: payload.sources.openMeteoMarine,
-                  },
-                },
-                INITIAL_KEYRING,
-              );
-              const e1 = await appendAuditEntry(
-                [e0],
-                {
-                  event_type: 'model_forecast',
-                  hub_id: peakEntry.id,
-                  summary: 'Initial hybrid MLP + 4-qubit VQC forecast batch',
-                  payload: {
-                    hubs: HUBS.length,
-                    epochs: 16,
-                    strict_keyed: true,
-                  },
-                },
-                INITIAL_KEYRING,
-              );
-              const seeded = [e0, e1];
-              setAuditEntries(seeded);
-              await runVerification(serializeChainJsonl(seeded), INITIAL_KEYRING, true);
-            } else if (force) {
-              const nextEntry = await appendAuditEntry(
-                prev,
-                {
-                  event_type: 'ingest_snapshot',
-                  hub_id: peakEntry.id,
-                  summary: `Manual refresh (${payload.feedMode}, ${payload.faaDelayCount} FAA delays)`,
-                  payload: {
-                    feed_mode: payload.feedMode,
-                    faa_delays: payload.faaDelayCount,
-                  },
-                },
-                keyring,
-              );
-              const updated = [...prev, nextEntry];
-              setAuditEntries(updated);
-              await runVerification(serializeChainJsonl(updated), keyring, strictKeyed);
+            try {
+              const auditRes = await fetch('/api/audit');
+              if (auditRes.ok) {
+                const existing = (await auditRes.json()) as ServerAuditState;
+                applyServerAudit(existing);
+                if (existing.entries.length === 0) {
+                  await recordServerAuditEvent({
+                    event_type: 'ingest_snapshot',
+                    hub_id: peakEntry.id,
+                    summary: `Live feed sync (${payload.feedMode}, ${payload.faaDelayCount} FAA delays)`,
+                    payload: {
+                      feed_mode: payload.feedMode,
+                      faa_delays: payload.faaDelayCount,
+                      open_meteo: payload.sources.openMeteo,
+                      marine: payload.sources.openMeteoMarine,
+                    },
+                  });
+                  await recordServerAuditEvent({
+                    event_type: 'model_forecast',
+                    hub_id: peakEntry.id,
+                    summary: 'Initial hybrid MLP + simulated 4-qubit VQC forecast batch',
+                    payload: {
+                      hubs: HUBS.length,
+                      epochs: 16,
+                      strict_keyed: true,
+                    },
+                  });
+                }
+              }
+            } catch {
+              // Non-fatal
             }
           })();
-          return prev;
-        });
+        } else if (force) {
+          void recordServerAuditEvent({
+            event_type: 'ingest_snapshot',
+            hub_id: peakEntry.id,
+            summary: `Manual refresh (${payload.feedMode}, ${payload.faaDelayCount} FAA delays)`,
+            payload: {
+              feed_mode: payload.feedMode,
+              faa_delays: payload.faaDelayCount,
+            },
+          });
+        }
         setOverviewSyncCount((c) => c + 1);
       } catch (err) {
         if (!silent) {
@@ -251,7 +278,7 @@ export default function App() {
         if (!silent) setIsLoadingFeed(false);
       }
     },
-    [keyring, runVerification, strictKeyed],
+    [applyServerAudit, recordServerAuditEvent],
   );
 
   const loadFlights = useCallback(async (force = false) => {
@@ -301,12 +328,12 @@ export default function App() {
     return () => window.clearInterval(tickTimer);
   }, [activeView, overviewAutoRefresh, loadFeeds, loadFlights, loadVessels]);
 
-  // Re-verify automatically when strictKeyed changes
+  // Re-verify on server when strictKeyed changes
   useEffect(() => {
-    if (activeJsonl.trim().length > 0) {
-      void runVerification(activeJsonl, keyring, strictKeyed);
+    if (auditEntries.length > 0) {
+      void runVerification(strictKeyed);
     }
-  }, [strictKeyed, activeJsonl, keyring, runVerification]);
+  }, [strictKeyed, auditEntries.length, runVerification]);
 
   // Compute predictions across all hubs
   const { signalsMap, classicalPreds, quantumPreds, ensembleScores, modeScores, tippingPoints } =
@@ -431,20 +458,15 @@ export default function App() {
     }));
     setIsTraining(false);
 
-    const entry = await appendAuditEntry(
-      auditEntries,
-      {
-        event_type: 'model_retrain',
-        hub_id: selectedHubId,
-        summary: `Retrained MLP & VQC (+12 ep), MAE ${(mlpNext.mae * 100).toFixed(2)}% / ${(vqcNext.mae * 100).toFixed(2)}%`,
-        payload: {
-          mlp_mae: Number(mlpNext.mae.toFixed(4)),
-          vqc_mae: Number(vqcNext.mae.toFixed(4)),
-        },
+    await recordServerAuditEvent({
+      event_type: 'model_retrain',
+      hub_id: selectedHubId,
+      summary: `Retrained MLP & simulated VQC (+12 ep), MAE ${(mlpNext.mae * 100).toFixed(2)}% / ${(vqcNext.mae * 100).toFixed(2)}%`,
+      payload: {
+        mlp_mae: Number(mlpNext.mae.toFixed(4)),
+        vqc_mae: Number(vqcNext.mae.toFixed(4)),
       },
-      keyring,
-    );
-    setAuditEntries((prev) => [...prev, entry]);
+    });
   };
 
   const handleRunAnnealing = async () => {
@@ -459,56 +481,34 @@ export default function App() {
       quboSynergy,
       nextSeed,
     );
-    const entry = await appendAuditEntry(
-      auditEntries,
-      {
-        event_type: 'qubo_allocation',
-        hub_id: nextSol.selectedIds.join(',') || 'none',
-        summary: `QUBO allocation (${businessMode}, $${quboBudget}k, J=${quboSynergy.toFixed(1)}×): ${nextSol.selectedIds.length} hubs, $${nextSol.totalCost}k used`,
-        payload: {
-          mode: businessMode,
-          budget_k: quboBudget,
-          synergy_weight: Number(quboSynergy.toFixed(2)),
-          selected_count: nextSol.selectedIds.length,
-          total_cost_k: nextSol.totalCost,
-          expected_lift: nextSol.expectedLift,
-          synergy_bonus: nextSol.synergyBonus,
-          final_energy: nextSol.finalEnergy,
-          exact_verified: nextSol.exactVerified,
-          seed: nextSeed,
-        },
+    await recordServerAuditEvent({
+      event_type: 'qubo_allocation',
+      hub_id: nextSol.selectedIds.join(',') || 'none',
+      summary: `QUBO allocation (${businessMode}, $${quboBudget}k, J=${quboSynergy.toFixed(1)}×): ${nextSol.selectedIds.length} hubs, $${nextSol.totalCost}k used`,
+      payload: {
+        mode: businessMode,
+        budget_k: quboBudget,
+        synergy_weight: Number(quboSynergy.toFixed(2)),
+        selected_count: nextSol.selectedIds.length,
+        total_cost_k: nextSol.totalCost,
+        expected_lift: nextSol.expectedLift,
+        synergy_bonus: nextSol.synergyBonus,
+        final_energy: nextSol.finalEnergy,
+        exact_verified: nextSol.exactVerified,
+        seed: nextSeed,
       },
-      keyring,
-    );
-    setAuditEntries((prev) => [...prev, entry]);
+    });
   };
 
   const handleRotateKey = async () => {
-    keyRotationCounter.current += 1;
-    const nextKeyId = `k${keyRotationCounter.current}-2026q4`;
-    const nextSecret = `quickpoint-rotated-secret-v${keyRotationCounter.current}-${Date.now().toString(36)}`;
-    const nextRing: KeyringConfig = {
-      activeKeyId: nextKeyId,
-      activeSecret: nextSecret,
-      previousKeys: [
-        { keyId: keyring.activeKeyId, secret: keyring.activeSecret },
-        ...keyring.previousKeys,
-      ],
-    };
-    const entry = await appendAuditEntry(
-      auditEntries,
-      {
-        event_type: 'key_rotation',
-        hub_id: 'system',
-        summary: `Rotated signing key from ${keyring.activeKeyId} to ${nextKeyId}`,
-        payload: { previous_key: keyring.activeKeyId, new_key: nextKeyId },
-      },
-      nextRing,
-    );
-    const updated = [...auditEntries, entry];
-    setKeyring(nextRing);
-    setAuditEntries(updated);
-    await runVerification(serializeChainJsonl(updated), nextRing, strictKeyed);
+    try {
+      const res = await fetch('/api/audit/rotate-key', { method: 'POST' });
+      if (!res.ok) return;
+      const data = (await res.json()) as ServerAuditState;
+      applyServerAudit(data);
+    } catch {
+      // Non-fatal
+    }
   };
 
   return (
@@ -598,11 +598,14 @@ export default function App() {
           <AuditView
             entries={auditEntries}
             jsonlText={activeJsonl}
-            keyring={keyring}
+            activeKeyId={activeKeyId}
+            retiredKeyCount={retiredKeyCount}
+            keySource={keySource}
+            storageMode={storageMode}
             strictKeyed={strictKeyed}
             onToggleStrictKeyed={() => setStrictKeyed((s) => !s)}
             verifyReport={verifyReport}
-            onVerify={() => void runVerification(activeJsonl, keyring, strictKeyed)}
+            onVerify={() => void runVerification(strictKeyed)}
             onRotateKey={() => void handleRotateKey()}
           />
         )}

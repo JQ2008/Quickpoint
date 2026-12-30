@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -5,6 +6,12 @@ import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { WEATHER_ANCHORS } from './src/data/geoData';
 import { HUBS } from './src/data/hubs';
+import {
+  appendAuditEntry,
+  KeyringConfig,
+  serializeChainJsonl,
+  verifyAuditChainJsonl,
+} from './src/lib/engines/audit';
 import { propagateSpillover } from './src/lib/engines/physics';
 import {
   parseYahooChart,
@@ -17,6 +24,7 @@ import {
   sampleVesselsEvenly,
 } from './src/lib/engines/vessels';
 import {
+  AuditEntry,
   HubLiveObservation,
   LiveAircraft,
   LiveAirDelay,
@@ -44,6 +52,184 @@ const FLIGHTS_CACHE_TTL_MS = 25_000;
 const VESSELS_CACHE_TTL_MS = 120_000;
 const STOCKS_CACHE_TTL_MS = 2_500;
 const STOCK_HISTORY_TTL_MS = 120_000;
+const FORCE_COOLDOWN_MS = 10_000;
+const READ_RATE_LIMIT_PER_MIN = 120;
+const WRITE_RATE_LIMIT_PER_MIN = 30;
+const MAX_AUDIT_JSONL_BYTES = 256_000;
+const ALLOWED_CLIENT_AUDIT_EVENTS = new Set<AuditEntry['event_type']>([
+  'ingest_snapshot',
+  'model_forecast',
+  'model_retrain',
+  'qubo_allocation',
+]);
+
+// Server-only HMAC keyring (never sent to the browser, never hardcoded)
+const AUDIT_DATA_DIR = path.resolve(__dirname, 'data');
+const AUDIT_LOG_PATH = path.resolve(AUDIT_DATA_DIR, 'audit.jsonl');
+const hasEnvAuditKey = Boolean(process.env.AUDIT_HMAC_KEY && process.env.AUDIT_HMAC_KEY.trim().length > 0);
+const auditKeySource: 'env' | 'ephemeral' = hasEnvAuditKey ? 'env' : 'ephemeral';
+let auditRotationCounter = 1;
+let auditStorageMode: 'file' | 'memory' = 'file';
+let auditKeyring: KeyringConfig = {
+  activeKeyId: hasEnvAuditKey ? 'k1-env' : 'k1-runtime',
+  activeSecret: hasEnvAuditKey
+    ? process.env.AUDIT_HMAC_KEY!.trim()
+    : crypto.randomBytes(32).toString('hex'),
+  previousKeys: [],
+};
+let auditEntries: AuditEntry[] = [];
+let auditWriteQueue: Promise<unknown> = Promise.resolve();
+
+function isSafeAuditPath(target: string): boolean {
+  return target.startsWith(AUDIT_DATA_DIR + path.sep);
+}
+
+function persistAuditAppend(entry: AuditEntry): void {
+  if (!isSafeAuditPath(AUDIT_LOG_PATH)) return;
+  try {
+    fs.mkdirSync(AUDIT_DATA_DIR, { recursive: true });
+    fs.appendFileSync(AUDIT_LOG_PATH, `${JSON.stringify(entry)}\n`, { encoding: 'utf8', mode: 0o600 });
+    auditStorageMode = 'file';
+  } catch {
+    auditStorageMode = 'memory';
+  }
+}
+
+function persistAuditReset(): void {
+  if (!isSafeAuditPath(AUDIT_LOG_PATH)) return;
+  try {
+    fs.mkdirSync(AUDIT_DATA_DIR, { recursive: true });
+    fs.writeFileSync(AUDIT_LOG_PATH, '', { encoding: 'utf8', mode: 0o600 });
+    auditStorageMode = 'file';
+  } catch {
+    auditStorageMode = 'memory';
+  }
+}
+
+async function initServerAuditStore(): Promise<void> {
+  if (!isSafeAuditPath(AUDIT_LOG_PATH)) {
+    auditStorageMode = 'memory';
+    return;
+  }
+  try {
+    if (fs.existsSync(AUDIT_LOG_PATH)) {
+      const raw = fs.readFileSync(AUDIT_LOG_PATH, 'utf8');
+      if (raw.trim().length > 0) {
+        const report = await verifyAuditChainJsonl(raw, {
+          activeKey: { keyId: auditKeyring.activeKeyId, secret: auditKeyring.activeSecret },
+          previousKeys: auditKeyring.previousKeys,
+          strictKeyed: true,
+        });
+        if (report.exitCode === 0) {
+          auditEntries = raw
+            .split(/\r?\n/)
+            .filter((l) => l.trim().length > 0)
+            .map((l) => JSON.parse(l) as AuditEntry);
+          return;
+        }
+        // Only reset unverified prior ephemeral session logs; never silently wipe env-keyed production logs
+        if (auditKeySource === 'ephemeral') {
+          persistAuditReset();
+          auditEntries = [];
+          return;
+        }
+        auditEntries = raw
+          .split(/\r?\n/)
+          .filter((l) => l.trim().length > 0)
+          .map((l) => {
+            try {
+              return JSON.parse(l) as AuditEntry;
+            } catch {
+              return null;
+            }
+          })
+          .filter((x): x is AuditEntry => x !== null);
+        return;
+      }
+    } else {
+      persistAuditReset();
+    }
+  } catch {
+    auditStorageMode = 'memory';
+  }
+}
+
+function enqueueAuditMutation<T>(fn: () => Promise<T>): Promise<T> {
+  const next = auditWriteQueue.then(fn, fn);
+  auditWriteQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
+function sanitizeAuditPayload(raw: unknown): Record<string, string | number | boolean> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const clean: Record<string, string | number | boolean> = {};
+  const entries = Object.entries(raw as Record<string, unknown>).slice(0, 16);
+  for (const [k, v] of entries) {
+    const safeKey = k.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+    if (!safeKey) continue;
+    if (typeof v === 'boolean') {
+      clean[safeKey] = v;
+    } else if (typeof v === 'number' && Number.isFinite(v)) {
+      clean[safeKey] = v;
+    } else if (typeof v === 'string') {
+      clean[safeKey] = v.slice(0, 120);
+    }
+  }
+  return clean;
+}
+
+// Per-IP sliding-window rate limiter & ?force=1 cooldown tracker
+const rateBuckets = new Map<string, number[]>();
+const forceCooldowns = new Map<string, number>();
+
+function createRateLimiter(maxPerMinute: number, bucketPrefix: string) {
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const now = Date.now();
+    const key = `${bucketPrefix}:${req.ip || 'unknown'}`;
+    const windowStart = now - 60_000;
+    const prev = rateBuckets.get(key) ?? [];
+    const recent = prev.filter((ts) => ts > windowStart);
+    if (recent.length >= maxPerMinute) {
+      const retryAfterSec = Math.max(1, Math.ceil((recent[0] + 60_000 - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: 'Rate limit exceeded. Please wait before retrying.',
+        retryAfterSec,
+      });
+      return;
+    }
+    recent.push(now);
+    rateBuckets.set(key, recent);
+    if (rateBuckets.size > 2000) {
+      for (const [k, timestamps] of rateBuckets.entries()) {
+        if (timestamps.length === 0 || timestamps[timestamps.length - 1] <= windowStart) {
+          rateBuckets.delete(k);
+        }
+      }
+    }
+    next();
+  };
+}
+
+function shouldAllowForce(endpoint: string, ip: string | undefined): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const key = `${endpoint}:${ip || 'unknown'}`;
+  const last = forceCooldowns.get(key) ?? 0;
+  const elapsed = now - last;
+  if (elapsed < FORCE_COOLDOWN_MS) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((FORCE_COOLDOWN_MS - elapsed) / 1000)) };
+  }
+  forceCooldowns.set(key, now);
+  if (forceCooldowns.size > 2000) {
+    for (const [k, ts] of forceCooldowns.entries()) {
+      if (now - ts > FORCE_COOLDOWN_MS * 2) forceCooldowns.delete(k);
+    }
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
 
 let cachedPayload: LiveFeedPayload | null = null;
 let cacheTimestamp = 0;
@@ -644,8 +830,14 @@ async function fetchLiveStocks(force = false): Promise<LiveStocksPayload> {
 }
 
 async function startServer() {
+  await initServerAuditStore();
+
   const app = express();
-  app.use(express.json());
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '256kb' }));
+
+  const readLimiter = createRateLimiter(READ_RATE_LIMIT_PER_MIN, 'read');
+  const writeLimiter = createRateLimiter(WRITE_RATE_LIMIT_PER_MIN, 'write');
 
   app.get('/api/health', (_req, res) => {
     const uptimeSec = Math.floor((Date.now() - STARTED_AT) / 1000);
@@ -655,12 +847,23 @@ async function startServer() {
       uptime_sec: uptimeSec,
       cached_feed_mode: cachedPayload?.feedMode ?? 'cold',
       hub_count: HUBS.length,
+      audit_entries: auditEntries.length,
+      audit_storage: auditStorageMode,
+      audit_key_source: auditKeySource,
     });
   });
 
-  app.get('/api/feeds', async (req, res) => {
+  app.get('/api/feeds', readLimiter, async (req, res) => {
     try {
-      const force = req.query.force === '1';
+      let force = req.query.force === '1';
+      if (force) {
+        const check = shouldAllowForce('feeds', req.ip);
+        if (!check.allowed) {
+          res.setHeader('Retry-After', String(check.retryAfterSec));
+          res.setHeader('X-Cache-Force-Throttled', '1');
+          force = false;
+        }
+      }
       const data = await fetchLiveFeeds(force);
       res.json(data);
     } catch {
@@ -670,9 +873,17 @@ async function startServer() {
     }
   });
 
-  app.get('/api/flights', async (req, res) => {
+  app.get('/api/flights', readLimiter, async (req, res) => {
     try {
-      const force = req.query.force === '1';
+      let force = req.query.force === '1';
+      if (force) {
+        const check = shouldAllowForce('flights', req.ip);
+        if (!check.allowed) {
+          res.setHeader('Retry-After', String(check.retryAfterSec));
+          res.setHeader('X-Cache-Force-Throttled', '1');
+          force = false;
+        }
+      }
       const data = await fetchLiveFlights(force);
       res.json(data);
     } catch {
@@ -685,9 +896,17 @@ async function startServer() {
     }
   });
 
-  app.get('/api/vessels', async (req, res) => {
+  app.get('/api/vessels', readLimiter, async (req, res) => {
     try {
-      const force = req.query.force === '1';
+      let force = req.query.force === '1';
+      if (force) {
+        const check = shouldAllowForce('vessels', req.ip);
+        if (!check.allowed) {
+          res.setHeader('Retry-After', String(check.retryAfterSec));
+          res.setHeader('X-Cache-Force-Throttled', '1');
+          force = false;
+        }
+      }
       const data = await fetchLiveVessels(force);
       res.json(data);
     } catch {
@@ -701,9 +920,17 @@ async function startServer() {
     }
   });
 
-  app.get('/api/stocks', async (req, res) => {
+  app.get('/api/stocks', readLimiter, async (req, res) => {
     try {
-      const force = req.query.force === '1';
+      let force = req.query.force === '1';
+      if (force) {
+        const check = shouldAllowForce('stocks', req.ip);
+        if (!check.allowed) {
+          res.setHeader('Retry-After', String(check.retryAfterSec));
+          res.setHeader('X-Cache-Force-Throttled', '1');
+          force = false;
+        }
+      }
       const data = await fetchLiveStocks(force);
       res.json(data);
     } catch {
@@ -715,6 +942,138 @@ async function startServer() {
             quotes: [],
           } satisfies LiveStocksPayload),
       );
+    }
+  });
+
+  // Server-authoritative HMAC-SHA-256 audit log routes (secrets never leave server)
+  app.get('/api/audit', readLimiter, async (_req, res) => {
+    const jsonl = serializeChainJsonl(auditEntries);
+    const verifyReport =
+      auditEntries.length > 0
+        ? await verifyAuditChainJsonl(jsonl, {
+            activeKey: { keyId: auditKeyring.activeKeyId, secret: auditKeyring.activeSecret },
+            previousKeys: auditKeyring.previousKeys,
+            strictKeyed: true,
+          })
+        : null;
+    res.json({
+      entries: auditEntries,
+      activeKeyId: auditKeyring.activeKeyId,
+      retiredKeyCount: auditKeyring.previousKeys.length,
+      keySource: auditKeySource,
+      storageMode: auditStorageMode,
+      verifyReport,
+    });
+  });
+
+  app.post('/api/audit/events', writeLimiter, async (req, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const rawType = typeof body?.event_type === 'string' ? (body.event_type as AuditEntry['event_type']) : null;
+    if (!rawType || !ALLOWED_CLIENT_AUDIT_EVENTS.has(rawType)) {
+      res.status(400).json({ error: 'Invalid or disallowed audit event_type.' });
+      return;
+    }
+    const rawHubId = typeof body?.hub_id === 'string' ? body.hub_id.trim() : '';
+    const hubId = rawHubId.replace(/[^a-zA-Z0-9,_-]/g, '').slice(0, 120) || 'system';
+    const summary = typeof body?.summary === 'string' ? body.summary.trim().slice(0, 280) : '';
+    if (!summary) {
+      res.status(400).json({ error: 'Audit summary is required.' });
+      return;
+    }
+    const payload = sanitizeAuditPayload(body?.payload);
+
+    try {
+      const result = await enqueueAuditMutation(async () => {
+        const entry = await appendAuditEntry(
+          auditEntries,
+          { event_type: rawType, hub_id: hubId, summary, payload },
+          auditKeyring,
+        );
+        auditEntries.push(entry);
+        persistAuditAppend(entry);
+        const verifyReport = await verifyAuditChainJsonl(serializeChainJsonl(auditEntries), {
+          activeKey: { keyId: auditKeyring.activeKeyId, secret: auditKeyring.activeSecret },
+          previousKeys: auditKeyring.previousKeys,
+          strictKeyed: true,
+        });
+        return { entry, verifyReport };
+      });
+      res.status(201).json({
+        entry: result.entry,
+        entries: auditEntries,
+        activeKeyId: auditKeyring.activeKeyId,
+        retiredKeyCount: auditKeyring.previousKeys.length,
+        keySource: auditKeySource,
+        storageMode: auditStorageMode,
+        verifyReport: result.verifyReport,
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to sign and persist audit entry.' });
+    }
+  });
+
+  app.post('/api/audit/verify', writeLimiter, async (req, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const strictKeyed = body?.strictKeyed !== false;
+    const submittedJsonl = typeof body?.jsonl === 'string' ? body.jsonl : null;
+    if (submittedJsonl && submittedJsonl.length > MAX_AUDIT_JSONL_BYTES) {
+      res.status(413).json({ error: 'Submitted JSONL exceeds maximum allowed size.' });
+      return;
+    }
+    const targetJsonl = submittedJsonl ?? serializeChainJsonl(auditEntries);
+    const report = await verifyAuditChainJsonl(targetJsonl, {
+      activeKey: { keyId: auditKeyring.activeKeyId, secret: auditKeyring.activeSecret },
+      previousKeys: auditKeyring.previousKeys,
+      strictKeyed,
+    });
+    res.json(report);
+  });
+
+  app.post('/api/audit/rotate-key', writeLimiter, async (_req, res) => {
+    try {
+      const result = await enqueueAuditMutation(async () => {
+        auditRotationCounter += 1;
+        const suffix = auditKeySource === 'env' ? 'rotated' : 'runtime';
+        const nextKeyId = `k${auditRotationCounter}-${suffix}`;
+        const prevKeyId = auditKeyring.activeKeyId;
+        const nextRing: KeyringConfig = {
+          activeKeyId: nextKeyId,
+          activeSecret: crypto.randomBytes(32).toString('hex'),
+          previousKeys: [
+            { keyId: auditKeyring.activeKeyId, secret: auditKeyring.activeSecret },
+            ...auditKeyring.previousKeys,
+          ],
+        };
+        const entry = await appendAuditEntry(
+          auditEntries,
+          {
+            event_type: 'key_rotation',
+            hub_id: 'system',
+            summary: `Rotated server signing key from ${prevKeyId} to ${nextKeyId}`,
+            payload: { previous_key: prevKeyId, new_key: nextKeyId },
+          },
+          nextRing,
+        );
+        auditKeyring = nextRing;
+        auditEntries.push(entry);
+        persistAuditAppend(entry);
+        const verifyReport = await verifyAuditChainJsonl(serializeChainJsonl(auditEntries), {
+          activeKey: { keyId: auditKeyring.activeKeyId, secret: auditKeyring.activeSecret },
+          previousKeys: auditKeyring.previousKeys,
+          strictKeyed: true,
+        });
+        return { verifyReport };
+      });
+      res.json({
+        entries: auditEntries,
+        activeKeyId: auditKeyring.activeKeyId,
+        retiredKeyCount: auditKeyring.previousKeys.length,
+        keySource: auditKeySource,
+        storageMode: auditStorageMode,
+        verifyReport: result.verifyReport,
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to rotate server signing key.' });
     }
   });
 

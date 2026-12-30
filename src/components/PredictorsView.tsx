@@ -148,7 +148,9 @@ export function PredictorsView({
             Classical NN vs. Quantum VQC Predictors
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            5-10-1 MLP neural network paired with an exact 4-qubit statevector variational circuit
+            5-10-1 MLP &amp; simulated 4-qubit statevector circuit
+            <span aria-hidden="true" className="mx-2 text-slate-600">·</span>
+            Synthetic disruption corpus
             <span aria-hidden="true" className="mx-2 text-slate-600">·</span>
             {training.epochs} epochs trained
           </p>

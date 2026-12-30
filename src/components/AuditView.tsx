@@ -1,12 +1,14 @@
 import { Check, Copy, Download, KeyRound, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { useState } from 'react';
 import { AuditEntry, AuditVerifyReport } from '../types/chokepoint';
-import { KeyringConfig } from '../lib/engines/audit';
 
 interface AuditViewProps {
   entries: AuditEntry[];
   jsonlText: string;
-  keyring: KeyringConfig;
+  activeKeyId: string;
+  retiredKeyCount: number;
+  keySource: 'env' | 'ephemeral';
+  storageMode: 'file' | 'memory';
   strictKeyed: boolean;
   onToggleStrictKeyed: () => void;
   verifyReport: AuditVerifyReport | null;
@@ -25,7 +27,10 @@ const EXIT_CODE_MEANINGS: { code: number; label: string; desc: string }[] = [
 export function AuditView({
   entries,
   jsonlText,
-  keyring,
+  activeKeyId,
+  retiredKeyCount,
+  keySource,
+  storageMode,
   strictKeyed,
   onToggleStrictKeyed,
   verifyReport,
@@ -65,11 +70,13 @@ export function AuditView({
             HMAC-SHA-256 Audit Chain Verifier
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Fail-closed HMAC-SHA-256 verifier
+            Server-signed HMAC-SHA-256 verifier
             <span aria-hidden="true" className="mx-2 text-slate-600">·</span>
             {entries.length} chained entries
             <span aria-hidden="true" className="mx-2 text-slate-600">·</span>
-            Active key <span className="font-mono text-slate-300">{keyring.activeKeyId}</span>
+            Active key <span className="font-mono text-slate-300">{activeKeyId}</span>
+            <span aria-hidden="true" className="mx-2 text-slate-600">·</span>
+            {storageMode === 'file' ? 'Append-only log' : 'Memory log'}
           </p>
         </div>
 
@@ -173,7 +180,8 @@ export function AuditView({
             Key Attribution Summary (--key-summary)
           </h2>
           <p className="mt-0.5 text-xs text-slate-400">
-            Active: {keyring.activeKeyId} · Retired fallback keys: {keyring.previousKeys.length}
+            Active: {activeKeyId} · Retired: {retiredKeyCount} ·{' '}
+            {keySource === 'env' ? 'Env key (AUDIT_HMAC_KEY)' : 'Server runtime key'}
           </p>
 
           <table className="mt-3 w-full border-collapse text-left font-mono text-xs tabular-nums">
